@@ -96,6 +96,10 @@
   "gpx.opacity": "Opasitet",
   "gpx.opacityShort": "Opas.",
   "gpx.pace": "Tempo",
+  "gpx.pinCount": {
+    "one": "{count} punkt",
+    "other": "{count} punkter"
+  },
   "gpx.remove": "Fjern",
   "gpx.removeAria": "Fjern spor",
   "gpx.slow": "Sakte (rød)",

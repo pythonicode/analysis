@@ -96,6 +96,10 @@
   "gpx.opacity": "Peittävyys",
   "gpx.opacityShort": "Peitt.",
   "gpx.pace": "Vauhti",
+  "gpx.pinCount": {
+    "one": "{count} piste",
+    "other": "{count} pistettä"
+  },
   "gpx.remove": "Poista",
   "gpx.removeAria": "Poista reitti",
   "gpx.slow": "Hidas (punainen)",

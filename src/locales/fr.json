@@ -96,6 +96,10 @@
   "gpx.opacity": "Opacité",
   "gpx.opacityShort": "Opac.",
   "gpx.pace": "Allure",
+  "gpx.pinCount": {
+    "one": "{count} épingle",
+    "other": "{count} épingles"
+  },
   "gpx.remove": "Retirer",
   "gpx.removeAria": "Retirer la trace",
   "gpx.slow": "Lent (rouge)",

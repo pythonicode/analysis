@@ -96,6 +96,10 @@
   "gpx.opacity": "Opacidade",
   "gpx.opacityShort": "Opac.",
   "gpx.pace": "Ritmo",
+  "gpx.pinCount": {
+    "one": "{count} alfinete",
+    "other": "{count} alfinetes"
+  },
   "gpx.remove": "Remover",
   "gpx.removeAria": "Remover percurso",
   "gpx.slow": "Lento (vermelho)",
