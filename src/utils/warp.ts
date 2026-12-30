@@ -1,164 +1,189 @@
-import type { GpxAnchor, Point } from '../types'
+import type { GpxAnchor, GpxTrack, Point } from '../types'
+
+/*
+ * GPX pin adjustment.
+ *
+ * A warped vertex is  A(p) + d(s):
+ *  - A is a similarity transform (move, rotate, uniform scale) used to line the
+ *    whole track up with the map. It comes from the first pins.
+ *  - d(s) is each pin's remaining offset, interpolated linearly by distance
+ *    along the track. A pin therefore only affects the track up to its
+ *    neighbouring pins (the ends of the track follow the first and last pin).
+ *
+ * Once a track has a third pin, A is baked into its points (`aligned`), so no
+ * later pin edit can move anything beyond the neighbouring pins. Linear
+ * interpolation also means that adding a pin never moves the track.
+ */
+
+/** The parts of a track that pin editing reads and writes. */
+export type TrackGeometry = Pick<GpxTrack, 'points' | 'anchors' | 'aligned'>
+
+/** Pins closer together than this fraction of the track's size cannot set rotation or scale. */
+const MIN_SPREAD_FRACTION = 0.05
+
+/** z -> (ar + i*ai) * z + (tx + i*ty) */
+interface Similarity {
+  ar: number
+  ai: number
+  tx: number
+  ty: number
+}
+
+const IDENTITY: Similarity = { ar: 1, ai: 0, tx: 0, ty: 0 }
+
+function applyTo(t: Similarity, x: number, y: number): Point {
+  return { x: t.ar * x - t.ai * y + t.tx, y: t.ai * x + t.ar * y + t.ty }
+}
+
+function boundingDiagonal(points: number[]): number {
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (let i = 0; i < points.length; i += 2) {
+    minX = Math.min(minX, points[i])
+    maxX = Math.max(maxX, points[i])
+    minY = Math.min(minY, points[i + 1])
+    maxY = Math.max(maxY, points[i + 1])
+  }
+  return Math.hypot(maxX - minX, maxY - minY) || 0
+}
 
 /**
- * Warps a flattened polyline so that each anchor's source point lands on its
- * target point, deforming the rest of the line smoothly:
- * - 0 anchors: identity
- * - 1 anchor: translation
- * - 2 anchors: similarity transform (translate + rotate + uniform scale)
- * - 3+ anchors: thin-plate spline interpolation
+ * Least-squares similarity from pin sources to targets. Exact for two pins.
+ * Falls back to a pure translation for one pin, or when the pins sit so close
+ * together (e.g. start and finish of a loop) that rotation and scale would be
+ * wildly unstable.
  */
-export function warpPoints(points: number[], anchors: GpxAnchor[]): number[] {
+function fitSimilarity(points: number[], anchors: GpxAnchor[]): Similarity {
+  const n = anchors.length
+  let sx = 0
+  let sy = 0
+  let tx = 0
+  let ty = 0
+  for (const { source, target } of anchors) {
+    sx += source.x / n
+    sy += source.y / n
+    tx += target.x / n
+    ty += target.y / n
+  }
+
+  let denom = 0
+  let re = 0
+  let im = 0
+  for (const { source, target } of anchors) {
+    const ux = source.x - sx
+    const uy = source.y - sy
+    const vx = target.x - tx
+    const vy = target.y - ty
+    denom += ux * ux + uy * uy
+    re += ux * vx + uy * vy
+    im += ux * vy - uy * vx
+  }
+
+  const spread = Math.sqrt(denom / n)
+  let ar = 1
+  let ai = 0
+  if (n > 1 && spread > boundingDiagonal(points) * MIN_SPREAD_FRACTION) {
+    ar = re / denom
+    ai = im / denom
+    // Targets dragged onto one spot would collapse the track to a point
+    if (Math.hypot(ar, ai) < 1e-3) {
+      ar = 1
+      ai = 0
+    }
+  }
+  return { ar, ai, tx: tx - (ar * sx - ai * sy), ty: ty - (ai * sx + ar * sy) }
+}
+
+interface PinOffset {
+  vertex: number
+  dx: number
+  dy: number
+}
+
+/** Each pin's vertex and what is left to correct after the transform, in track order. */
+function pinOffsets(
+  points: number[],
+  anchors: GpxAnchor[],
+  transform: Similarity,
+): PinOffset[] {
+  const byVertex = new Map<number, PinOffset>()
+  for (const { source, target } of anchors) {
+    const vertex = nearestVertex(points, source).index
+    const moved = applyTo(transform, source.x, source.y)
+    byVertex.set(vertex, {
+      vertex,
+      dx: target.x - moved.x,
+      dy: target.y - moved.y,
+    })
+  }
+  return [...byVertex.values()].sort((a, b) => a.vertex - b.vertex)
+}
+
+/** Distance along the polyline at every vertex. */
+function arcLengths(points: number[]): number[] {
+  const out = [0]
+  for (let i = 2; i < points.length; i += 2) {
+    out.push(
+      out[out.length - 1] +
+        Math.hypot(points[i] - points[i - 2], points[i + 1] - points[i - 1]),
+    )
+  }
+  return out
+}
+
+/**
+ * Warps a flattened polyline so that every pinned vertex lands on its target.
+ * With two pins on an unaligned track this is a plain move/rotate/scale.
+ */
+export function warpPoints(
+  points: number[],
+  anchors: GpxAnchor[],
+  aligned = false,
+): number[] {
   if (anchors.length === 0) return points
 
-  if (anchors.length === 1) {
-    const { source, target } = anchors[0]
-    const dx = target.x - source.x
-    const dy = target.y - source.y
-    return points.map((v, i) => (i % 2 === 0 ? v + dx : v + dy))
-  }
-
-  if (anchors.length === 2) {
-    return similarityWarp(points, anchors)
-  }
-
-  return thinPlateSplineWarp(points, anchors)
-}
-
-/**
- * Exact similarity transform through two point pairs, using complex-number
- * math: f(z) = t1 + a (z - s1) with a = (t2 - t1) / (s2 - s1).
- */
-function similarityWarp(points: number[], anchors: GpxAnchor[]): number[] {
-  const [a1, a2] = anchors
-  const sdx = a2.source.x - a1.source.x
-  const sdy = a2.source.y - a1.source.y
-  const denom = sdx * sdx + sdy * sdy
-  if (denom < 1e-12) {
-    // Degenerate (both anchors on the same source point): translate only
-    return warpPoints(points, [a1])
-  }
-  const tdx = a2.target.x - a1.target.x
-  const tdy = a2.target.y - a1.target.y
-  // a = (t2 - t1) / (s2 - s1) as complex division
-  const ar = (tdx * sdx + tdy * sdy) / denom
-  const ai = (tdy * sdx - tdx * sdy) / denom
+  const transform = aligned ? IDENTITY : fitSimilarity(points, anchors)
+  const pins = pinOffsets(points, anchors, transform)
+  const lengths = arcLengths(points)
 
   const out = new Array<number>(points.length)
-  for (let i = 0; i < points.length; i += 2) {
-    const zx = points[i] - a1.source.x
-    const zy = points[i + 1] - a1.source.y
-    out[i] = a1.target.x + ar * zx - ai * zy
-    out[i + 1] = a1.target.y + ar * zy + ai * zx
-  }
-  return out
-}
-
-/** TPS radial basis kernel U(r^2) = r^2 log r, expressed via squared distance. */
-function kernel(r2: number): number {
-  return r2 > 1e-12 ? 0.5 * r2 * Math.log(r2) : 0
-}
-
-/**
- * Thin-plate spline with affine part. Solves
- *   [K + lambda*I  P] [w]   [v]
- *   [P^T           0] [a] = [0]
- * once per output dimension (shared factorization via multi-RHS elimination).
- */
-function thinPlateSplineWarp(points: number[], anchors: GpxAnchor[]): number[] {
-  const n = anchors.length
-  const size = n + 3
-  const lambda = 1e-6
-
-  // Normalize coordinates to keep the system well conditioned
-  let scale = 0
-  for (const a of anchors) {
-    scale = Math.max(scale, Math.abs(a.source.x), Math.abs(a.source.y))
-  }
-  if (scale < 1e-9) scale = 1
-  const sx = anchors.map((a) => a.source.x / scale)
-  const sy = anchors.map((a) => a.source.y / scale)
-
-  // Build the augmented system with two right-hand sides (target x and y)
-  const m: number[][] = Array.from({ length: size }, () =>
-    new Array<number>(size + 2).fill(0),
-  )
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < n; j++) {
-      const dx = sx[i] - sx[j]
-      const dy = sy[i] - sy[j]
-      m[i][j] = kernel(dx * dx + dy * dy) + (i === j ? lambda : 0)
-    }
-    m[i][n] = 1
-    m[i][n + 1] = sx[i]
-    m[i][n + 2] = sy[i]
-    m[n][i] = 1
-    m[n + 1][i] = sx[i]
-    m[n + 2][i] = sy[i]
-    m[i][size] = anchors[i].target.x / scale
-    m[i][size + 1] = anchors[i].target.y / scale
-  }
-
-  if (!solveInPlace(m, size, 2)) {
-    // Singular system (e.g. collinear duplicate sources): fall back
-    return similarityWarp(points, [anchors[0], anchors[n - 1]])
-  }
-
-  const wx = m.map((row) => row[size])
-  const wy = m.map((row) => row[size + 1])
-
-  const out = new Array<number>(points.length)
-  for (let i = 0; i < points.length; i += 2) {
-    const px = points[i] / scale
-    const py = points[i + 1] / scale
-    let ox = wx[n] + wx[n + 1] * px + wx[n + 2] * py
-    let oy = wy[n] + wy[n + 1] * px + wy[n + 2] * py
-    for (let k = 0; k < n; k++) {
-      const dx = px - sx[k]
-      const dy = py - sy[k]
-      const u = kernel(dx * dx + dy * dy)
-      ox += wx[k] * u
-      oy += wy[k] * u
-    }
-    out[i] = ox * scale
-    out[i + 1] = oy * scale
+  let next = 0 // first pin at or after the current vertex
+  for (let v = 0; v < points.length / 2; v++) {
+    while (next < pins.length && pins[next].vertex < v) next++
+    const after = pins[Math.min(next, pins.length - 1)]
+    const before = pins[Math.max(0, next - 1)]
+    const span = lengths[after.vertex] - lengths[before.vertex]
+    const u =
+      span > 0
+        ? Math.min(1, Math.max(0, (lengths[v] - lengths[before.vertex]) / span))
+        : 1
+    const moved = applyTo(transform, points[v * 2], points[v * 2 + 1])
+    out[v * 2] = moved.x + before.dx + (after.dx - before.dx) * u
+    out[v * 2 + 1] = moved.y + before.dy + (after.dy - before.dy) * u
   }
   return out
 }
 
 /**
- * Gaussian elimination with partial pivoting on an augmented matrix
- * (`size` columns + `rhsCount` right-hand sides). Returns false if singular.
+ * Bakes the current move/rotate/scale into the track so that later pin edits
+ * are purely local. The rendered track does not change.
  */
-function solveInPlace(m: number[][], size: number, rhsCount: number): boolean {
-  const cols = size + rhsCount
-  for (let col = 0; col < size; col++) {
-    let pivot = col
-    for (let row = col + 1; row < size; row++) {
-      if (Math.abs(m[row][col]) > Math.abs(m[pivot][col])) pivot = row
-    }
-    if (Math.abs(m[pivot][col]) < 1e-12) return false
-    if (pivot !== col) {
-      const tmp = m[col]
-      m[col] = m[pivot]
-      m[pivot] = tmp
-    }
-    for (let row = 0; row < size; row++) {
-      if (row === col) continue
-      const factor = m[row][col] / m[col][col]
-      if (factor === 0) continue
-      for (let c = col; c < cols; c++) {
-        m[row][c] -= factor * m[col][c]
-      }
-    }
+export function alignTrack(track: TrackGeometry): TrackGeometry {
+  if (track.aligned || track.anchors.length === 0) return track
+  const transform = fitSimilarity(track.points, track.anchors)
+  const points = new Array<number>(track.points.length)
+  for (let i = 0; i < points.length; i += 2) {
+    const p = applyTo(transform, track.points[i], track.points[i + 1])
+    points[i] = p.x
+    points[i + 1] = p.y
   }
-  for (let row = 0; row < size; row++) {
-    const d = m[row][row]
-    for (let c = size; c < cols; c++) {
-      m[row][c] /= d
-    }
-  }
-  return true
+  const anchors = track.anchors.map(({ source, target }) => ({
+    source: applyTo(transform, source.x, source.y),
+    target,
+  }))
+  return { points, anchors, aligned: true }
 }
 
 /** Index of the polyline vertex closest to `p`, with its coordinates. */

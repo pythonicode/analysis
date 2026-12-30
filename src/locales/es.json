@@ -96,6 +96,10 @@
   "gpx.opacity": "Opacidad",
   "gpx.opacityShort": "Opac.",
   "gpx.pace": "Ritmo",
+  "gpx.pinCount": {
+    "one": "{count} pin",
+    "other": "{count} pines"
+  },
   "gpx.remove": "Quitar",
   "gpx.removeAria": "Quitar recorrido",
   "gpx.slow": "Lento (rojo)",

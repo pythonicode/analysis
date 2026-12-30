@@ -96,6 +96,10 @@
   "gpx.opacity": "Opacity",
   "gpx.opacityShort": "Opac",
   "gpx.pace": "Pace",
+  "gpx.pinCount": {
+    "one": "{count} pin",
+    "other": "{count} pins"
+  },
   "gpx.remove": "Remove",
   "gpx.removeAria": "Remove track",
   "gpx.slow": "Slow (red)",

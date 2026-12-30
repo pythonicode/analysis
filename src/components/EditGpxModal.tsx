@@ -320,8 +320,7 @@ export default function EditGpxModal({
                     {track.name}
                   </span>
                   <span className="modal-track-meta">
-                    {track.anchors.length} pin
-                    {track.anchors.length === 1 ? '' : 's'}
+                    {t('gpx.pinCount', { count: track.anchors.length })}
                   </span>
                   <div className="modal-track-actions">
                     {isTouch ? (
