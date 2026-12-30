@@ -76,16 +76,3 @@ export function simplifyPath(points: number[], epsilon: number): number[] {
   }
   return result
 }
-
-/** Flattened points plus the source vertex index of each kept point. */
-export function simplifyPathKeepingIndices(
-  points: number[],
-  epsilon: number,
-): { points: number[]; indices: number[] } {
-  const indices = simplifyPathIndices(points, epsilon)
-  const simplified: number[] = []
-  for (const index of indices) {
-    simplified.push(points[index * 2]!, points[index * 2 + 1]!)
-  }
-  return { points: simplified, indices }
-}

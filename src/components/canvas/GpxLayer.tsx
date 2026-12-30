@@ -3,8 +3,12 @@ import { Circle, Group, Layer, Line, Shape } from 'react-konva'
 import type { KonvaEventObject } from 'konva/lib/Node'
 import type { Context } from 'konva/lib/Context'
 import { useAppStore } from '../../store'
-import { nearestVertex, warpPoints } from '../../utils/warp'
-import { simplifyPathKeepingIndices } from '../../utils/geometry'
+import {
+  alignTrack,
+  nearestVertex,
+  warpPoints,
+  type TrackGeometry,
+} from '../../utils/warp'
 import { resolveGpxStrokeWidth } from '../../utils/gpx'
 import {
   computeHrSeries,
@@ -16,14 +20,12 @@ import {
   hrToColor,
   paceToColor,
 } from '../../utils/gpxMetrics'
-import type { GpxAnchor, GpxTrack } from '../../types'
+import type { GpxTrack } from '../../types'
 import type { LayoutMode } from '../../hooks/useLayoutMode'
 import MapRotationGroup from './MapRotationGroup'
 import { getMapPointer } from '../../utils/mapPointer'
 
 const LONG_PRESS_MS = 500
-/** Map-unit tolerance for the live thin-plate preview while a pin is dragged. */
-const DRAG_PREVIEW_EPSILON = 2
 
 interface HeatRun {
   color: string
@@ -87,26 +89,18 @@ function Track({
   viewportScale: number
 }) {
   const updateTrack = useAppStore((s) => s.updateTrack)
-  const [dragAnchors, setDragAnchors] = useState<GpxAnchor[] | null>(null)
+  /** Track geometry while a pin is being dragged; committed on release */
+  const [dragGeometry, setDragGeometry] = useState<TrackGeometry | null>(null)
   const longPressTimerRef = useRef<number | null>(null)
   const longPressIndexRef = useRef<number | null>(null)
   const dragRafRef = useRef<number | null>(null)
-  const pendingAnchorsRef = useRef<GpxAnchor[] | null>(null)
+  const pendingRef = useRef<TrackGeometry | null>(null)
 
-  const anchors = dragAnchors ?? track.anchors
-  const anchorsRef = useRef(anchors)
-  anchorsRef.current = anchors
-
-  const previewingSpline = dragAnchors !== null && anchors.length >= 3
-  const decimated = useMemo(() => {
-    if (!previewingSpline) return null
-    return simplifyPathKeepingIndices(track.points, DRAG_PREVIEW_EPSILON)
-  }, [previewingSpline, track.points])
-
-  const sourcePoints = decimated?.points ?? track.points
+  const geometry = dragGeometry ?? track
+  const { points, anchors, aligned } = geometry
   const warped = useMemo(
-    () => warpPoints(sourcePoints, anchors),
-    [sourcePoints, anchors],
+    () => warpPoints(points, anchors, aligned),
+    [points, anchors, aligned],
   )
 
   useEffect(() => {
@@ -171,34 +165,52 @@ function Track({
     const stage = e.target.getStage()
     const pos = stage ? getMapPointer(stage) : null
     if (!pos) return
-    const vertex = nearestVertex(warped, pos)
+    const vertex = nearestVertex(warped, pos).index
+    // From the third pin on, edits are local: bake the overall alignment first
+    const base = track.anchors.length >= 2 ? alignTrack(track) : track
     const source = {
-      x: track.points[vertex.index * 2],
-      y: track.points[vertex.index * 2 + 1],
+      x: base.points[vertex * 2],
+      y: base.points[vertex * 2 + 1],
     }
-    const duplicate = track.anchors.some(
+    const duplicate = base.anchors.some(
       (a) => a.source.x === source.x && a.source.y === source.y,
     )
     if (duplicate) return
+    const target = { x: warped[vertex * 2], y: warped[vertex * 2 + 1] }
     updateTrack(track.id, {
-      anchors: [
-        ...track.anchors,
-        { source, target: { x: vertex.x, y: vertex.y } },
-      ],
+      points: base.points,
+      aligned: base.aligned,
+      anchors: [...base.anchors, { source, target }],
     })
   }
 
-  const movePin = (index: number, e: KonvaEventObject<DragEvent>) => {
-    const base = pendingAnchorsRef.current ?? anchorsRef.current
-    const next = base.map((a, i) =>
+  /** The track's geometry, ready for a pin to be moved or removed. */
+  const editableGeometry = (): TrackGeometry =>
+    track.anchors.length >= 3 ? alignTrack(track) : track
+
+  const withPinAt = (
+    base: TrackGeometry,
+    index: number,
+    e: KonvaEventObject<DragEvent>,
+  ): TrackGeometry => ({
+    points: base.points,
+    aligned: base.aligned,
+    anchors: base.anchors.map((a, i) =>
       i === index ? { ...a, target: { x: e.target.x(), y: e.target.y() } } : a,
+    ),
+  })
+
+  const movePin = (index: number, e: KonvaEventObject<DragEvent>) => {
+    pendingRef.current = withPinAt(
+      pendingRef.current ?? editableGeometry(),
+      index,
+      e,
     )
-    pendingAnchorsRef.current = next
     if (dragRafRef.current != null) return
     dragRafRef.current = requestAnimationFrame(() => {
       dragRafRef.current = null
-      const pending = pendingAnchorsRef.current
-      if (pending) setDragAnchors(pending)
+      const pending = pendingRef.current
+      if (pending) setDragGeometry(pending)
     })
   }
 
@@ -207,19 +219,29 @@ function Track({
       cancelAnimationFrame(dragRafRef.current)
       dragRafRef.current = null
     }
-    const base = pendingAnchorsRef.current ?? anchorsRef.current
-    const next = base.map((a, i) =>
-      i === index ? { ...a, target: { x: e.target.x(), y: e.target.y() } } : a,
+    const next = withPinAt(
+      pendingRef.current ?? editableGeometry(),
+      index,
+      e,
     )
-    pendingAnchorsRef.current = null
-    setDragAnchors(null)
-    updateTrack(track.id, { anchors: next })
+    pendingRef.current = null
+    setDragGeometry(null)
+    updateTrack(track.id, {
+      points: next.points,
+      aligned: next.aligned,
+      anchors: next.anchors,
+    })
   }
 
   const removePin = (index: number) => {
-    setDragAnchors(null)
+    setDragGeometry(null)
+    const base = editableGeometry()
+    const remaining = base.anchors.filter((_, i) => i !== index)
     updateTrack(track.id, {
-      anchors: track.anchors.filter((_, i) => i !== index),
+      points: base.points,
+      // With no pins left, the next two set the overall alignment again
+      aligned: remaining.length > 0 && base.aligned,
+      anchors: remaining,
     })
   }
 
@@ -249,19 +271,17 @@ function Track({
   const heatRuns = useMemo(() => {
     if (!heatMapMode) return []
     const vertexCount = warped.length / 2
-    const indices = decimated?.indices
     return buildHeatRuns(vertexCount, (index) => {
-      const sourceIndex = indices?.[index] ?? index
       if (paceMode && paceScale) {
         return paceToColor(
-          paceSamples[sourceIndex]?.paceMinPerKm ?? null,
+          paceSamples[index]?.paceMinPerKm ?? null,
           paceScale.min,
           paceScale.max,
         )
       }
       if (hrMode && hrScale) {
         return hrToColor(
-          hrSamples[sourceIndex]?.hrBpm ?? null,
+          hrSamples[index]?.hrBpm ?? null,
           hrScale.min,
           hrScale.max,
         )
@@ -271,7 +291,6 @@ function Track({
   }, [
     heatMapMode,
     warped,
-    decimated,
     paceMode,
     paceScale,
     paceSamples,
@@ -391,13 +410,7 @@ function Track({
             x={anchor.target.x}
             y={anchor.target.y}
             draggable
-            onDragStart={() => {
-              clearLongPress()
-              if (pendingAnchorsRef.current == null) {
-                pendingAnchorsRef.current = anchorsRef.current
-                setDragAnchors(anchorsRef.current)
-              }
-            }}
+            onDragStart={clearLongPress}
             onDragMove={(e) => movePin(index, e)}
             onDragEnd={(e) => commitPin(index, e)}
             onContextMenu={(e) => handlePinContextMenu(index, e)}

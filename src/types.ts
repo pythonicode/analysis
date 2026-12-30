@@ -36,8 +36,10 @@ export interface GpxTrack {
   name: string
   /** Flattened [x1, y1, ...] source points in map coordinates (initial fit baked in) */
   points: number[]
-  /** Georeferencing control points; rendered geometry is warp(points, anchors) */
+  /** Georeferencing control points; rendered geometry is warp(points, anchors, aligned) */
   anchors: GpxAnchor[]
+  /** True once the overall move/rotate/scale is baked into `points`, making pin edits local */
+  aligned?: boolean
   color: string
   /** 0..1 track opacity */
   opacity: number
